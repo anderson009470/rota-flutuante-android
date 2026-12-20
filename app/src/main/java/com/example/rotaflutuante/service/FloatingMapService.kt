@@ -33,6 +33,7 @@ import org.osmdroid.tileprovider.modules.SqlTileWriter
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
@@ -118,18 +119,23 @@ class FloatingMapService : Service() {
             }
         }
 
-        // Fonte alternativa sem API KEY REQUIRED da Carto; para produção contínua,
-        // substitua o URL base por um provedor com chave própria (ex.: MapTiler/LocationIQ).
-        val tileSource = XYTileSource(
+        // ArcGIS usa ordem z/y/x (diferente do z/x/y padrão do osmdroid);
+        // para produção contínua, troque por um provedor z/x/y com chave própria via BuildConfig.
+        val tileSource = object : XYTileSource(
             "ArcGisWorldStreet",
             0,
             19,
             256,
-            ".png",
-            arrayOf(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/"
-            )
-        )
+            "",
+            arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile")
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val z = MapTileIndex.getZoom(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                return "$baseUrl/$z/$y/$x"
+            }
+        }
 
         mapView = view.findViewById(R.id.floatingMap)
         mapView.setTileSource(tileSource)
