@@ -43,12 +43,19 @@ object RouteHelper {
             }
 
             val candidates = buildAddressCandidates(cleaned)
-            var lastError = "$label não encontrado"
+            var lastError = "$label sem correspondência"
 
             for (candidate in candidates) {
-                when (val res = queryNominatim(candidate)) {
-                    is GeocodeOutcome.Success -> return@withContext res
-                    is GeocodeOutcome.Failure -> lastError = res.reason
+                when (val nom = queryNominatim(candidate)) {
+                    is GeocodeOutcome.Success -> return@withContext nom
+                    is GeocodeOutcome.Failure -> lastError = nom.reason
+                }
+            }
+
+            for (candidate in candidates) {
+                when (val photon = queryPhoton(candidate)) {
+                    is GeocodeOutcome.Success -> return@withContext photon
+                    is GeocodeOutcome.Failure -> lastError = photon.reason
                 }
             }
 
@@ -67,11 +74,15 @@ object RouteHelper {
             .replace(Regex(",?\\s*n[º°]?\\s*\\d+[a-zA-Z0-9-]*", RegexOption.IGNORE_CASE), "")
             .replace(Regex(",\\s*\\d+\\b"), "")
             .trim()
+        val withoutPraca = withoutNumber
+            .replace(Regex("(?i)^praça\\s+"), "Centro ")
+            .trim()
 
         return listOf(
             withRegion,
             "$normalized, Brasil",
             if (withoutNumber.isNotEmpty()) "$withoutNumber, Pernambuco, Brasil" else "",
+            if (withoutPraca.isNotEmpty()) "$withoutPraca, Pernambuco, Brasil" else "",
             normalized
         ).filter { it.isNotBlank() }.distinct()
     }
@@ -88,11 +99,11 @@ object RouteHelper {
 
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    return GeocodeOutcome.Failure("HTTP ${resp.code}")
+                    return GeocodeOutcome.Failure("Nominatim HTTP ${resp.code}")
                 }
                 val body = resp.body?.string().orEmpty()
                 if (body.isBlank()) {
-                    return GeocodeOutcome.Failure("resposta vazia")
+                    return GeocodeOutcome.Failure("Nominatim vazio")
                 }
 
                 val arr = JSONArray(body)
@@ -109,7 +120,53 @@ object RouteHelper {
                 GeocodeOutcome.Success(GeoPoint(lat, lon))
             }
         } catch (e: Exception) {
-            GeocodeOutcome.Failure(e.javaClass.simpleName)
+            GeocodeOutcome.Failure("Nominatim ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun queryPhoton(queryText: String): GeocodeOutcome {
+        return try {
+            val encoded = URLEncoder.encode(queryText, "UTF-8")
+            val url = "https://photon.komoot.io/api/?q=$encoded&limit=1&lang=pt"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept-Language", ACCEPT_LANGUAGE)
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return GeocodeOutcome.Failure("Photon HTTP ${resp.code}")
+                }
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) {
+                    return GeocodeOutcome.Failure("Photon vazio")
+                }
+
+                val json = JSONObject(body)
+                val features = json.optJSONArray("features")
+                if (features == null || features.length() == 0) {
+                    return GeocodeOutcome.Failure("sem correspondência")
+                }
+
+                val coords = features.getJSONObject(0)
+                    .optJSONObject("geometry")
+                    ?.optJSONArray("coordinates")
+                    ?: return GeocodeOutcome.Failure("sem coordenadas")
+
+                if (coords.length() < 2) {
+                    return GeocodeOutcome.Failure("coordenadas inválidas")
+                }
+
+                val lon = coords.optDouble(0, Double.NaN)
+                val lat = coords.optDouble(1, Double.NaN)
+                if (lat.isNaN() || lon.isNaN()) {
+                    return GeocodeOutcome.Failure("coordenadas inválidas")
+                }
+                GeocodeOutcome.Success(GeoPoint(lat, lon))
+            }
+        } catch (e: Exception) {
+            GeocodeOutcome.Failure("Photon ${e.javaClass.simpleName}")
         }
     }
 
