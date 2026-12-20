@@ -14,6 +14,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -54,6 +55,13 @@ class FloatingMapService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var routeJob: Job? = null
 
+    private var lastStartedKey = ""
+    private var lastStartedAtMs = 0L
+
+    private var iconAtual: BitmapDrawable? = null
+    private var iconColeta: BitmapDrawable? = null
+    private var iconEntrega: BitmapDrawable? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -67,6 +75,14 @@ class FloatingMapService : Service() {
             setStatusText("Erro: coleta ou entrega vazia")
             return START_NOT_STICKY
         }
+
+        val key = "$coleta|$entrega"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastStartedKey && (now - lastStartedAtMs) < 4_000L && routeJob?.isActive == true) {
+            return START_NOT_STICKY
+        }
+        lastStartedKey = key
+        lastStartedAtMs = now
 
         carregarRotaNoMapa(coleta, entrega)
         return START_NOT_STICKY
@@ -144,6 +160,10 @@ class FloatingMapService : Service() {
         mapView.setTileSource(tileSource)
         mapView.setMultiTouchControls(true)
 
+        iconAtual = iconAtual ?: buildMarkerIcon("V", Color.parseColor("#1E88E5"))
+        iconColeta = iconColeta ?: buildMarkerIcon("C", Color.parseColor("#FF6B00"))
+        iconEntrega = iconEntrega ?: buildMarkerIcon("E", Color.parseColor("#2E7D32"))
+
         val btnToggleSize = view.findViewById<Button>(R.id.btnToggleSize)
         btnToggleSize.setOnClickListener {
             isCompact = !isCompact
@@ -167,12 +187,7 @@ class FloatingMapService : Service() {
         floatingView?.findViewById<TextView>(R.id.txtRouteInfo)?.text = message
     }
 
-    private fun criarMarcadorColorido(
-        point: GeoPoint,
-        title: String,
-        letra: String,
-        corFundo: Int
-    ): Marker {
+    private fun buildMarkerIcon(letra: String, corFundo: Int): BitmapDrawable {
         val size = dpToPx(34)
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -200,12 +215,7 @@ class FloatingMapService : Service() {
         val textY = size / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
         canvas.drawText(letra, size / 2f, textY, textPaint)
 
-        return Marker(mapView).apply {
-            position = point
-            this.title = title
-            icon = BitmapDrawable(resources, bitmap)
-            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-        }
+        return BitmapDrawable(resources, bitmap)
     }
 
     private fun obterPosicaoAtual(): GeoPoint? {
@@ -288,24 +298,39 @@ class FloatingMapService : Service() {
             ptAtual?.let {
                 pontos.add(it)
                 mapView.overlays.add(
-                    criarMarcadorColorido(it, "Você (Atual)", "V", Color.parseColor("#1E88E5"))
+                    Marker(mapView).apply {
+                        position = it
+                        title = "Você (Atual)"
+                        icon = iconAtual
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    }
                 )
             }
 
             pontos.add(ptColeta)
             mapView.overlays.add(
-                criarMarcadorColorido(ptColeta, "Coleta", "C", Color.parseColor("#FF6B00"))
+                Marker(mapView).apply {
+                    position = ptColeta
+                    title = "Coleta"
+                    icon = iconColeta
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                }
             )
 
             pontos.add(ptEntrega)
             mapView.overlays.add(
-                criarMarcadorColorido(ptEntrega, "Entrega", "E", Color.parseColor("#2E7D32"))
+                Marker(mapView).apply {
+                    position = ptEntrega
+                    title = "Entrega"
+                    icon = iconEntrega
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                }
             )
 
             if (pontos.size >= 2) {
                 val box = BoundingBox.fromGeoPoints(pontos).increaseByScale(1.35f)
                 mapView.post {
-                    mapView.zoomToBoundingBox(box, true)
+                    mapView.zoomToBoundingBox(box, false)
                     mapView.invalidate()
                 }
             } else {
