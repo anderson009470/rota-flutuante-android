@@ -17,8 +17,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Android SDK components
+        run: |
+          SDK_ROOT=/usr/local/lib/android/sdk
+          yes | $SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --sdk_root=$SDK_ROOT --licenses || true
+          $SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --sdk_root=$SDK_ROOT \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon || ./gradlew assembleDebug
+        run: |
+          chmod +x ./gradlew || true
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleDebug
+          else
+            gradle assembleDebug --no-daemon
+          fi
