@@ -16,55 +16,67 @@ data class RouteResult(
     val durationMin: Int
 )
 
+sealed class GeocodeOutcome {
+    data class Success(val point: GeoPoint) : GeocodeOutcome()
+    data class Failure(val reason: String) : GeocodeOutcome()
+}
+
+sealed class RouteOutcome {
+    data class Success(val route: RouteResult) : RouteOutcome()
+    data class Failure(val reason: String) : RouteOutcome()
+}
+
 object RouteHelper {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    // Identificador exigido pela política de uso do Nominatim e endpoints públicos
     private const val USER_AGENT = "RotaFlutuanteApp/1.0 (anderson009470@outlook.com)"
     private const val ACCEPT_LANGUAGE = "pt-BR,pt;q=0.9"
 
-    suspend fun geocode(address: String): GeoPoint? = withContext(Dispatchers.IO) {
-        val cleaned = address.trim()
-        if (cleaned.isEmpty()) return@withContext null
+    suspend fun geocodeWithStatus(address: String, label: String): GeocodeOutcome =
+        withContext(Dispatchers.IO) {
+            val cleaned = address.trim()
+            if (cleaned.isEmpty()) {
+                return@withContext GeocodeOutcome.Failure("$label vazio")
+            }
 
-        val candidates = buildAddressCandidates(cleaned)
-        for (candidate in candidates) {
-            val point = queryNominatim(candidate)
-            if (point != null) return@withContext point
+            val candidates = buildAddressCandidates(cleaned)
+            var lastError = "$label não encontrado"
+
+            for (candidate in candidates) {
+                when (val res = queryNominatim(candidate)) {
+                    is GeocodeOutcome.Success -> return@withContext res
+                    is GeocodeOutcome.Failure -> lastError = res.reason
+                }
+            }
+
+            GeocodeOutcome.Failure("$label: $lastError")
         }
-        null
-    }
 
     private fun buildAddressCandidates(address: String): List<String> {
-        val normalized = address
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        val withState = if (normalized.contains("pernambuco", ignoreCase = true) ||
-            normalized.contains("pe", ignoreCase = true) ||
+        val normalized = address.replace(Regex("\\s+"), " ").trim()
+        val hasRegion = normalized.contains("pernambuco", ignoreCase = true) ||
+            normalized.contains("igarassu", ignoreCase = true) ||
+            normalized.contains("recife", ignoreCase = true) ||
             normalized.contains("brasil", ignoreCase = true)
-        ) {
-            normalized
-        } else {
-            "$normalized, Pernambuco, Brasil"
-        }
 
+        val withRegion = if (hasRegion) normalized else "$normalized, Pernambuco, Brasil"
         val withoutNumber = normalized
             .replace(Regex(",?\\s*n[º°]?\\s*\\d+[a-zA-Z0-9-]*", RegexOption.IGNORE_CASE), "")
             .replace(Regex(",\\s*\\d+\\b"), "")
             .trim()
 
         return listOf(
-            withState,
+            withRegion,
             "$normalized, Brasil",
             if (withoutNumber.isNotEmpty()) "$withoutNumber, Pernambuco, Brasil" else "",
             normalized
         ).filter { it.isNotBlank() }.distinct()
     }
 
-    private fun queryNominatim(queryText: String): GeoPoint? {
+    private fun queryNominatim(queryText: String): GeocodeOutcome {
         return try {
             val encoded = URLEncoder.encode(queryText, "UTF-8")
             val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=json&limit=1&countrycodes=br"
@@ -75,35 +87,46 @@ object RouteHelper {
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    return GeocodeOutcome.Failure("HTTP ${resp.code}")
+                }
                 val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) return null
+                if (body.isBlank()) {
+                    return GeocodeOutcome.Failure("resposta vazia")
+                }
 
                 val arr = JSONArray(body)
-                if (arr.length() == 0) return null
+                if (arr.length() == 0) {
+                    return GeocodeOutcome.Failure("sem correspondência")
+                }
 
                 val obj = arr.getJSONObject(0)
-                val lat = obj.optString("lat").toDoubleOrNull() ?: return null
-                val lon = obj.optString("lon").toDoubleOrNull() ?: return null
-                GeoPoint(lat, lon)
+                val lat = obj.optString("lat").toDoubleOrNull()
+                val lon = obj.optString("lon").toDoubleOrNull()
+                if (lat == null || lon == null) {
+                    return GeocodeOutcome.Failure("coordenadas inválidas")
+                }
+                GeocodeOutcome.Success(GeoPoint(lat, lon))
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            GeocodeOutcome.Failure(e.javaClass.simpleName)
         }
     }
 
-    suspend fun getRoute(origem: GeoPoint, destino: GeoPoint): RouteResult? =
+    suspend fun getRouteWithStatus(origem: GeoPoint, destino: GeoPoint): RouteOutcome =
         fetchOsrmRoute(listOf(origem, destino))
 
-    suspend fun getMultiLegRoute(
+    suspend fun getMultiLegRouteWithStatus(
         atual: GeoPoint,
         coleta: GeoPoint,
         entrega: GeoPoint
-    ): RouteResult? = fetchOsrmRoute(listOf(atual, coleta, entrega))
+    ): RouteOutcome = fetchOsrmRoute(listOf(atual, coleta, entrega))
 
-    private suspend fun fetchOsrmRoute(waypoints: List<GeoPoint>): RouteResult? =
+    private suspend fun fetchOsrmRoute(waypoints: List<GeoPoint>): RouteOutcome =
         withContext(Dispatchers.IO) {
-            if (waypoints.size < 2) return@withContext null
+            if (waypoints.size < 2) {
+                return@withContext RouteOutcome.Failure("pontos insuficientes")
+            }
 
             return@withContext try {
                 val coordsPath = waypoints.joinToString(";") { pt ->
@@ -119,38 +142,48 @@ object RouteHelper {
                     .build()
 
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@withContext null
+                    if (!resp.isSuccessful) {
+                        return@withContext RouteOutcome.Failure("OSRM HTTP ${resp.code}")
+                    }
                     val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) return@withContext null
+                    if (body.isBlank()) {
+                        return@withContext RouteOutcome.Failure("OSRM vazio")
+                    }
 
                     val json = JSONObject(body)
-                    if (json.optString("code") != "Ok") return@withContext null
+                    val code = json.optString("code")
+                    if (code != "Ok") {
+                        return@withContext RouteOutcome.Failure("OSRM: $code")
+                    }
 
-                    val routes = json.optJSONArray("routes") ?: return@withContext null
-                    if (routes.length() == 0) return@withContext null
+                    val routes = json.optJSONArray("routes")
+                    if (routes == null || routes.length() == 0) {
+                        return@withContext RouteOutcome.Failure("sem rota")
+                    }
 
                     val route = routes.getJSONObject(0)
                     val distKm = route.optDouble("distance", 0.0) / 1000.0
                     val durMin = (route.optDouble("duration", 0.0) / 60.0).toInt()
 
-                    val geometry = route.optJSONObject("geometry") ?: return@withContext null
-                    val coords = geometry.optJSONArray("coordinates") ?: return@withContext null
+                    val coords = route.optJSONObject("geometry")?.optJSONArray("coordinates")
+                        ?: return@withContext RouteOutcome.Failure("geometria ausente")
 
                     val geoPoints = ArrayList<GeoPoint>(coords.length())
                     for (i in 0 until coords.length()) {
                         val c = coords.optJSONArray(i) ?: continue
                         if (c.length() >= 2) {
-                            val lon = c.getDouble(0)
-                            val lat = c.getDouble(1)
-                            geoPoints.add(GeoPoint(lat, lon))
+                            geoPoints.add(GeoPoint(c.getDouble(1), c.getDouble(0)))
                         }
                     }
 
-                    if (geoPoints.isEmpty()) return@withContext null
-                    RouteResult(geoPoints, distKm, durMin)
+                    if (geoPoints.isEmpty()) {
+                        return@withContext RouteOutcome.Failure("rota vazia")
+                    }
+
+                    RouteOutcome.Success(RouteResult(geoPoints, distKm, durMin))
                 }
-            } catch (_: Exception) {
-                null
+            } catch (e: Exception) {
+                RouteOutcome.Failure("OSRM ${e.javaClass.simpleName}")
             }
         }
 }
