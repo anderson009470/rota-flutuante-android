@@ -118,16 +118,16 @@ class FloatingMapService : Service() {
             }
         }
 
+        // Fonte alternativa sem API KEY REQUIRED da Carto; para produção contínua,
+        // substitua o URL base por um provedor com chave própria (ex.: MapTiler/LocationIQ).
         val tileSource = XYTileSource(
-            "CartoVoyagerCache",
+            "ArcGisWorldStreet",
             0,
             19,
             256,
             ".png",
             arrayOf(
-                "https://a.basemaps.cartocdn.com/rastertiles/voyager/",
-                "https://b.basemaps.cartocdn.com/rastertiles/voyager/",
-                "https://c.basemaps.cartocdn.com/rastertiles/voyager/"
+                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/"
             )
         )
 
