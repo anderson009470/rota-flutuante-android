@@ -63,28 +63,29 @@ object RouteHelper {
         }
 
     private fun buildAddressCandidates(address: String): List<String> {
-        val normalized = address.replace(Regex("\\s+"), " ").trim()
+        val normalized = address
+            .replace(Regex("[º°]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
         val hasRegion = normalized.contains("pernambuco", ignoreCase = true) ||
             normalized.contains("igarassu", ignoreCase = true) ||
+            normalized.contains("itapissuma", ignoreCase = true) ||
             normalized.contains("recife", ignoreCase = true) ||
             normalized.contains("brasil", ignoreCase = true)
 
         val withRegion = if (hasRegion) normalized else "$normalized, Pernambuco, Brasil"
         val withoutNumber = normalized
-            .replace(Regex(",?\\s*n[º°]?\\s*\\d+[a-zA-Z0-9-]*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex(",?\\s*n?\\s*\\d+[a-zA-Z0-9-]*", RegexOption.IGNORE_CASE), "")
             .replace(Regex(",\\s*\\d+\\b"), "")
-            .trim()
-        val withoutPraca = withoutNumber
-            .replace(Regex("(?i)^praça\\s+"), "Centro ")
             .trim()
 
         return listOf(
             withRegion,
             "$normalized, Brasil",
             if (withoutNumber.isNotEmpty()) "$withoutNumber, Pernambuco, Brasil" else "",
-            if (withoutPraca.isNotEmpty()) "$withoutPraca, Pernambuco, Brasil" else "",
             normalized
-        ).filter { it.isNotBlank() }.distinct()
+        ).filter { it.length >= 3 }.distinct()
     }
 
     private fun queryNominatim(queryText: String): GeocodeOutcome {
@@ -126,12 +127,20 @@ object RouteHelper {
 
     private fun queryPhoton(queryText: String): GeocodeOutcome {
         return try {
-            val encoded = URLEncoder.encode(queryText, "UTF-8")
-            val url = "https://photon.komoot.io/api/?q=$encoded&limit=1&lang=pt"
+            val sanitized = queryText
+                .replace(Regex("[º°]"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (sanitized.length < 3) {
+                return GeocodeOutcome.Failure("consulta curta")
+            }
+
+            val encoded = URLEncoder.encode(sanitized, "UTF-8")
+            val url = "https://photon.komoot.io/api/?q=$encoded&limit=1"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
-                .header("Accept-Language", ACCEPT_LANGUAGE)
+                .header("Accept", "application/json")
                 .build()
 
             client.newCall(req).execute().use { resp ->
