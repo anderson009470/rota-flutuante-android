@@ -9,6 +9,7 @@ import org.json.JSONObject
 import org.osmdroid.util.GeoPoint
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 data class RouteResult(
     val points: List<GeoPoint>,
@@ -35,32 +36,45 @@ object RouteHelper {
     private const val USER_AGENT = "RotaFlutuanteApp/1.0 (anderson009470@outlook.com)"
     private const val ACCEPT_LANGUAGE = "pt-BR,pt;q=0.9"
 
-    suspend fun geocodeWithStatus(address: String, label: String): GeocodeOutcome =
-        withContext(Dispatchers.IO) {
-            val cleaned = address.trim()
-            if (cleaned.isEmpty()) {
-                return@withContext GeocodeOutcome.Failure("$label vazio")
-            }
+    // Bounding box aproximado de Pernambuco (lon_min, lat_max, lon_max, lat_min)
+    private const val PE_VIEWBOX = "-41.35,-7.30,-34.80,-9.50"
 
-            val candidates = buildAddressCandidates(cleaned)
-            var lastError = "$label sem correspondência"
-
-            for (candidate in candidates) {
-                when (val nom = queryNominatim(candidate)) {
-                    is GeocodeOutcome.Success -> return@withContext nom
-                    is GeocodeOutcome.Failure -> lastError = nom.reason
-                }
-            }
-
-            for (candidate in candidates) {
-                when (val photon = queryPhoton(candidate)) {
-                    is GeocodeOutcome.Success -> return@withContext photon
-                    is GeocodeOutcome.Failure -> lastError = photon.reason
-                }
-            }
-
-            GeocodeOutcome.Failure("$label: $lastError")
+    suspend fun geocodeWithStatus(
+        address: String,
+        label: String,
+        anchor: GeoPoint? = null
+    ): GeocodeOutcome = withContext(Dispatchers.IO) {
+        val cleaned = address.trim()
+        if (cleaned.isEmpty()) {
+            return@withContext GeocodeOutcome.Failure("$label vazio")
         }
+
+        val candidates = buildAddressCandidates(cleaned)
+        var lastError = "$label sem correspondência"
+
+        for (candidate in candidates) {
+            when (val nom = queryNominatim(candidate, anchor, boundedToPe = true)) {
+                is GeocodeOutcome.Success -> return@withContext nom
+                is GeocodeOutcome.Failure -> lastError = nom.reason
+            }
+        }
+
+        for (candidate in candidates) {
+            when (val photon = queryPhoton(candidate, anchor)) {
+                is GeocodeOutcome.Success -> return@withContext photon
+                is GeocodeOutcome.Failure -> lastError = photon.reason
+            }
+        }
+
+        for (candidate in candidates) {
+            when (val nomFallback = queryNominatim(candidate, anchor, boundedToPe = false)) {
+                is GeocodeOutcome.Success -> return@withContext nomFallback
+                is GeocodeOutcome.Failure -> lastError = nomFallback.reason
+            }
+        }
+
+        GeocodeOutcome.Failure("$label: $lastError")
+    }
 
     private fun buildAddressCandidates(address: String): List<String> {
         val normalized = address
@@ -88,10 +102,19 @@ object RouteHelper {
         ).filter { it.length >= 3 }.distinct()
     }
 
-    private fun queryNominatim(queryText: String): GeocodeOutcome {
+    private fun isInsidePernambuco(point: GeoPoint): Boolean {
+        return point.latitude in -9.60..-7.20 && point.longitude in -41.50..-34.70
+    }
+
+    private fun queryNominatim(
+        queryText: String,
+        anchor: GeoPoint?,
+        boundedToPe: Boolean
+    ): GeocodeOutcome {
         return try {
             val encoded = URLEncoder.encode(queryText, "UTF-8")
-            val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=json&limit=1&countrycodes=br"
+            val boundedParam = if (boundedToPe) "&viewbox=$PE_VIEWBOX&bounded=1" else "&viewbox=$PE_VIEWBOX"
+            val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=json&limit=5&countrycodes=br$boundedParam"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
@@ -112,20 +135,26 @@ object RouteHelper {
                     return GeocodeOutcome.Failure("sem correspondência")
                 }
 
-                val obj = arr.getJSONObject(0)
-                val lat = obj.optString("lat").toDoubleOrNull()
-                val lon = obj.optString("lon").toDoubleOrNull()
-                if (lat == null || lon == null) {
+                val points = mutableListOf<GeoPoint>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val lat = obj.optString("lat").toDoubleOrNull() ?: continue
+                    val lon = obj.optString("lon").toDoubleOrNull() ?: continue
+                    points.add(GeoPoint(lat, lon))
+                }
+                if (points.isEmpty()) {
                     return GeocodeOutcome.Failure("coordenadas inválidas")
                 }
-                GeocodeOutcome.Success(GeoPoint(lat, lon))
+
+                val best = pickBestPoint(points, anchor, strictPe = boundedToPe)
+                GeocodeOutcome.Success(best)
             }
         } catch (e: Exception) {
             GeocodeOutcome.Failure("Nominatim ${e.javaClass.simpleName}")
         }
     }
 
-    private fun queryPhoton(queryText: String): GeocodeOutcome {
+    private fun queryPhoton(queryText: String, anchor: GeoPoint?): GeocodeOutcome {
         return try {
             val sanitized = queryText
                 .replace(Regex("[º°]"), "")
@@ -136,7 +165,8 @@ object RouteHelper {
             }
 
             val encoded = URLEncoder.encode(sanitized, "UTF-8")
-            val url = "https://photon.komoot.io/api/?q=$encoded&limit=1"
+            val bias = anchor?.let { "&lat=${it.latitude}&lon=${it.longitude}" } ?: "&lat=-7.83&lon=-34.90"
+            val url = "https://photon.komoot.io/api/?q=$encoded&limit=5$bias"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
@@ -158,25 +188,46 @@ object RouteHelper {
                     return GeocodeOutcome.Failure("sem correspondência")
                 }
 
-                val coords = features.getJSONObject(0)
-                    .optJSONObject("geometry")
-                    ?.optJSONArray("coordinates")
-                    ?: return GeocodeOutcome.Failure("sem coordenadas")
-
-                if (coords.length() < 2) {
+                val points = mutableListOf<GeoPoint>()
+                for (i in 0 until features.length()) {
+                    val coords = features.getJSONObject(i)
+                        .optJSONObject("geometry")
+                        ?.optJSONArray("coordinates") ?: continue
+                    if (coords.length() < 2) continue
+                    val lon = coords.optDouble(0, Double.NaN)
+                    val lat = coords.optDouble(1, Double.NaN)
+                    if (!lat.isNaN() && !lon.isNaN()) {
+                        points.add(GeoPoint(lat, lon))
+                    }
+                }
+                if (points.isEmpty()) {
                     return GeocodeOutcome.Failure("coordenadas inválidas")
                 }
 
-                val lon = coords.optDouble(0, Double.NaN)
-                val lat = coords.optDouble(1, Double.NaN)
-                if (lat.isNaN() || lon.isNaN()) {
-                    return GeocodeOutcome.Failure("coordenadas inválidas")
-                }
-                GeocodeOutcome.Success(GeoPoint(lat, lon))
+                val best = pickBestPoint(points, anchor, strictPe = true)
+                GeocodeOutcome.Success(best)
             }
         } catch (e: Exception) {
             GeocodeOutcome.Failure("Photon ${e.javaClass.simpleName}")
         }
+    }
+
+    private fun pickBestPoint(
+        points: List<GeoPoint>,
+        anchor: GeoPoint?,
+        strictPe: Boolean
+    ): GeoPoint {
+        val pePoints = points.filter(::isInsidePernambuco)
+        val pool = when {
+            pePoints.isNotEmpty() -> pePoints
+            strictPe -> points
+            else -> points
+        }
+
+        if (anchor == null) return pool.first()
+        return pool.minByOrNull { pt ->
+            abs(pt.latitude - anchor.latitude) + abs(pt.longitude - anchor.longitude)
+        } ?: pool.first()
     }
 
     suspend fun getRouteWithStatus(origem: GeoPoint, destino: GeoPoint): RouteOutcome =
