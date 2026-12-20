@@ -19,7 +19,9 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.example.rotaflutuante.R
+import com.example.rotaflutuante.network.GeocodeOutcome
 import com.example.rotaflutuante.network.RouteHelper
+import com.example.rotaflutuante.network.RouteOutcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,11 +55,14 @@ class FloatingMapService : Service() {
         val coleta = safeIntent.getStringExtra("COLETA")?.trim().orEmpty()
         val entrega = safeIntent.getStringExtra("ENTREGA")?.trim().orEmpty()
 
-        if (coleta.isEmpty() || entrega.isEmpty()) return START_NOT_STICKY
-
         if (floatingView == null) criarJanelaFlutuante()
-        carregarRotaNoMapa(coleta, entrega)
 
+        if (coleta.isEmpty() || entrega.isEmpty()) {
+            setStatusText("Erro: coleta ou entrega vazia")
+            return START_NOT_STICKY
+        }
+
+        carregarRotaNoMapa(coleta, entrega)
         return START_NOT_STICKY
     }
 
@@ -70,6 +75,8 @@ class FloatingMapService : Service() {
         osmConfig.userAgentValue = "RotaFlutuanteApp/1.0 (anderson009470@outlook.com)"
         osmConfig.osmdroidBasePath = baseDir
         osmConfig.osmdroidTileCache = tileDir
+        osmConfig.tileDownloadThreads = 2
+        osmConfig.tileFileSystemCacheMaxBytes = 150L * 1024L * 1024L
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val view = LayoutInflater.from(this).inflate(R.layout.layout_floating_map, null)
@@ -111,8 +118,8 @@ class FloatingMapService : Service() {
             }
         }
 
-        val cartoDarkTileSource = XYTileSource(
-            "CartoVoyager",
+        val tileSource = XYTileSource(
+            "CartoVoyagerCache",
             0,
             19,
             256,
@@ -125,7 +132,7 @@ class FloatingMapService : Service() {
         )
 
         mapView = view.findViewById(R.id.floatingMap)
-        mapView.setTileSource(cartoDarkTileSource)
+        mapView.setTileSource(tileSource)
         mapView.setMultiTouchControls(true)
 
         view.findViewById<Button>(R.id.btnCloseMap).setOnClickListener {
@@ -133,6 +140,10 @@ class FloatingMapService : Service() {
         }
 
         windowManager.addView(view, params)
+    }
+
+    private fun setStatusText(message: String) {
+        floatingView?.findViewById<TextView>(R.id.txtRouteInfo)?.text = message
     }
 
     private fun obterPosicaoAtual(): GeoPoint? {
@@ -151,7 +162,7 @@ class FloatingMapService : Service() {
             LocationManager.PASSIVE_PROVIDER
         )
 
-        val bestLocation = providers
+        return providers
             .mapNotNull { provider ->
                 try {
                     lm.getLastKnownLocation(provider)
@@ -160,34 +171,44 @@ class FloatingMapService : Service() {
                 }
             }
             .maxByOrNull { it.time }
-
-        return bestLocation?.let { GeoPoint(it.latitude, it.longitude) }
+            ?.let { GeoPoint(it.latitude, it.longitude) }
     }
 
     private fun carregarRotaNoMapa(coleta: String, entrega: String) {
-        val txtInfo = floatingView?.findViewById<TextView>(R.id.txtRouteInfo)
-        txtInfo?.text = "Buscando GPS e traçando rota..."
+        setStatusText("Buscando GPS e endereços...")
 
         routeJob?.cancel()
         routeJob = serviceScope.launch {
             val ptAtual = obterPosicaoAtual()
-            val ptColeta = RouteHelper.geocode(coleta)
-            val ptEntrega = RouteHelper.geocode(entrega)
 
-            if (ptColeta == null || ptEntrega == null) {
-                txtInfo?.text = "Endereço não encontrado no mapa."
+            val coletaRes = RouteHelper.geocodeWithStatus(coleta, "Coleta")
+            if (coletaRes is GeocodeOutcome.Failure) {
+                setStatusText("Erro ${coletaRes.reason}")
                 return@launch
             }
 
-            val route = if (ptAtual != null) {
-                RouteHelper.getMultiLegRoute(ptAtual, ptColeta, ptEntrega)
+            val entregaRes = RouteHelper.geocodeWithStatus(entrega, "Entrega")
+            if (entregaRes is GeocodeOutcome.Failure) {
+                setStatusText("Erro ${entregaRes.reason}")
+                return@launch
+            }
+
+            val ptColeta = (coletaRes as GeocodeOutcome.Success).point
+            val ptEntrega = (entregaRes as GeocodeOutcome.Success).point
+
+            setStatusText("Calculando rota...")
+            val routeRes = if (ptAtual != null) {
+                RouteHelper.getMultiLegRouteWithStatus(ptAtual, ptColeta, ptEntrega)
             } else {
-                RouteHelper.getRoute(ptColeta, ptEntrega)
+                RouteHelper.getRouteWithStatus(ptColeta, ptEntrega)
             }
 
-            if (route == null) {
-                txtInfo?.text = "Falha ao calcular rota no OSRM."
-                return@launch
+            val route = when (routeRes) {
+                is RouteOutcome.Success -> routeRes.route
+                is RouteOutcome.Failure -> {
+                    setStatusText("Erro ${routeRes.reason}")
+                    return@launch
+                }
             }
 
             mapView.overlays.clear()
@@ -233,7 +254,7 @@ class FloatingMapService : Service() {
             }
 
             val prefixo = if (ptAtual != null) "Atual→Coleta→Entrega" else "Coleta→Entrega (sem GPS)"
-            txtInfo?.text = String.format("%s • %.1f km • ~%d min", prefixo, route.distanceKm, route.durationMin)
+            setStatusText(String.format("%s • %.1f km • ~%d min", prefixo, route.distanceKm, route.durationMin))
         }
     }
 
