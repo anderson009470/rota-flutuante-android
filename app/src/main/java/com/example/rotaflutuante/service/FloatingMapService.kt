@@ -5,8 +5,12 @@ import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.drawable.BitmapDrawable
 import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
@@ -45,6 +49,7 @@ class FloatingMapService : Service() {
     private lateinit var params: WindowManager.LayoutParams
     private var floatingView: View? = null
     private lateinit var mapView: MapView
+    private var isCompact = false
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var routeJob: Job? = null
@@ -119,8 +124,6 @@ class FloatingMapService : Service() {
             }
         }
 
-        // ArcGIS usa ordem z/y/x (diferente do z/x/y padrão do osmdroid);
-        // para produção contínua, troque por um provedor z/x/y com chave própria via BuildConfig.
         val tileSource = object : XYTileSource(
             "ArcGisWorldStreet",
             0,
@@ -141,6 +144,16 @@ class FloatingMapService : Service() {
         mapView.setTileSource(tileSource)
         mapView.setMultiTouchControls(true)
 
+        val btnToggleSize = view.findViewById<Button>(R.id.btnToggleSize)
+        btnToggleSize.setOnClickListener {
+            isCompact = !isCompact
+            val lp = mapView.layoutParams
+            lp.height = if (isCompact) dpToPx(88) else dpToPx(220)
+            mapView.layoutParams = lp
+            btnToggleSize.text = if (isCompact) "Abrir" else "Mini"
+            windowManager.updateViewLayout(floatingView, params)
+        }
+
         view.findViewById<Button>(R.id.btnCloseMap).setOnClickListener {
             stopSelf()
         }
@@ -148,8 +161,51 @@ class FloatingMapService : Service() {
         windowManager.addView(view, params)
     }
 
+    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
+
     private fun setStatusText(message: String) {
         floatingView?.findViewById<TextView>(R.id.txtRouteInfo)?.text = message
+    }
+
+    private fun criarMarcadorColorido(
+        point: GeoPoint,
+        title: String,
+        letra: String,
+        corFundo: Int
+    ): Marker {
+        val size = dpToPx(34)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = corFundo
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = dpToPx(2).toFloat()
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dpToPx(14).toFloat()
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+
+        val radius = size / 2f - dpToPx(2)
+        canvas.drawCircle(size / 2f, size / 2f, radius, circlePaint)
+        canvas.drawCircle(size / 2f, size / 2f, radius, borderPaint)
+
+        val textY = size / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+        canvas.drawText(letra, size / 2f, textY, textPaint)
+
+        return Marker(mapView).apply {
+            position = point
+            this.title = title
+            icon = BitmapDrawable(resources, bitmap)
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+        }
     }
 
     private fun obterPosicaoAtual(): GeoPoint? {
@@ -187,19 +243,21 @@ class FloatingMapService : Service() {
         routeJob = serviceScope.launch {
             val ptAtual = obterPosicaoAtual()
 
-            val coletaRes = RouteHelper.geocodeWithStatus(coleta, "Coleta")
+            val coletaRes = RouteHelper.geocodeWithStatus(coleta, "Coleta", ptAtual)
             if (coletaRes is GeocodeOutcome.Failure) {
                 setStatusText("Erro ${coletaRes.reason}")
                 return@launch
             }
 
-            val entregaRes = RouteHelper.geocodeWithStatus(entrega, "Entrega")
+            val ptColeta = (coletaRes as GeocodeOutcome.Success).point
+            val anchorEntrega = ptAtual ?: ptColeta
+
+            val entregaRes = RouteHelper.geocodeWithStatus(entrega, "Entrega", anchorEntrega)
             if (entregaRes is GeocodeOutcome.Failure) {
                 setStatusText("Erro ${entregaRes.reason}")
                 return@launch
             }
 
-            val ptColeta = (coletaRes as GeocodeOutcome.Success).point
             val ptEntrega = (entregaRes as GeocodeOutcome.Success).point
 
             setStatusText("Calculando rota...")
@@ -229,23 +287,20 @@ class FloatingMapService : Service() {
             val pontos = mutableListOf<GeoPoint>()
             ptAtual?.let {
                 pontos.add(it)
-                Marker(mapView).apply {
-                    position = it
-                    title = "Você (Atual)"
-                }.also { m -> mapView.overlays.add(m) }
+                mapView.overlays.add(
+                    criarMarcadorColorido(it, "Você (Atual)", "V", Color.parseColor("#1E88E5"))
+                )
             }
 
             pontos.add(ptColeta)
-            Marker(mapView).apply {
-                position = ptColeta
-                title = "Coleta"
-            }.also { m -> mapView.overlays.add(m) }
+            mapView.overlays.add(
+                criarMarcadorColorido(ptColeta, "Coleta", "C", Color.parseColor("#FF6B00"))
+            )
 
             pontos.add(ptEntrega)
-            Marker(mapView).apply {
-                position = ptEntrega
-                title = "Entrega"
-            }.also { m -> mapView.overlays.add(m) }
+            mapView.overlays.add(
+                criarMarcadorColorido(ptEntrega, "Entrega", "E", Color.parseColor("#2E7D32"))
+            )
 
             if (pontos.size >= 2) {
                 val box = BoundingBox.fromGeoPoints(pontos).increaseByScale(1.35f)
@@ -259,7 +314,7 @@ class FloatingMapService : Service() {
                 mapView.invalidate()
             }
 
-            val prefixo = if (ptAtual != null) "Atual→Coleta→Entrega" else "Coleta→Entrega (sem GPS)"
+            val prefixo = if (ptAtual != null) "V→C→E" else "C→E (sem GPS)"
             setStatusText(String.format("%s • %.1f km • ~%d min", prefixo, route.distanceKm, route.durationMin))
         }
     }
