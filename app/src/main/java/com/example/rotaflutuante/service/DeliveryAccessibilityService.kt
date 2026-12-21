@@ -15,56 +15,54 @@ class DeliveryAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!AppPrefs.isServiceEnabled(this)) return
 
-        val pkg = event?.packageName?.toString() ?: rootInActiveWindow?.packageName?.toString()
+        val pkg = event?.packageName?.toString() ?: rootInActiveWindow?.packageName?.toString() ?: return
         val allowedApps = AppPrefs.getSelectedPackages(this)
-        if (pkg == null || pkg !in allowedApps) return
+        val isIfood = pkg.contains("ifood", ignoreCase = true) || pkg == AppPrefs.PKG_IFOOD
+        if (pkg !in allowedApps && !isIfood) return
 
         val rootNode = rootInActiveWindow ?: return
         val textos = mutableListOf<String>()
         coletarTextos(rootNode, textos)
 
-        val (coleta, entrega) = extrairColetaEntrega(textos) ?: return
-        val routeKey = "$pkg|$coleta|$entrega"
         val now = SystemClock.elapsedRealtime()
+        if ((now - lastDispatchMs) < 2_000L) return
 
-        // Evita disparo repetido a cada atualização de tela e ANR
-        if (routeKey == lastRouteKey && (now - lastDispatchMs) < 15_000L) return
-        if ((now - lastDispatchMs) < 2_500L) return
+        val par = extrairColetaEntrega(textos)
+        if (par != null) {
+            val (coleta, entrega) = par
+            val routeKey = "$pkg|$coleta|$entrega"
+            if (routeKey == lastRouteKey && (now - lastDispatchMs) < 12_000L) return
 
-        lastRouteKey = routeKey
-        lastDispatchMs = now
-
-        val intent = Intent(this, FloatingMapService::class.java).apply {
-            putExtra("COLETA", coleta)
-            putExtra("ENTREGA", entrega)
+            lastRouteKey = routeKey
+            lastDispatchMs = now
+            startService(
+                Intent(this, FloatingMapService::class.java).apply {
+                    putExtra("COLETA", coleta)
+                    putExtra("ENTREGA", entrega)
+                }
+            )
+            return
         }
-        startService(intent)
+
+        // Quando toca oferta no iFood sem endereço completo na tela, garante a bolha ativa
+        if (isIfood && textos.any { it.contains("aceitar", true) || it.contains("rota", true) || it.contains("coleta", true) }) {
+            val pingKey = "$pkg|ping"
+            if (pingKey != lastRouteKey || (now - lastDispatchMs) > 20_000L) {
+                lastRouteKey = pingKey
+                lastDispatchMs = now
+                if (AppPrefs.isBubbleEnabled(this)) {
+                    startService(Intent(this, FloatingBubbleService::class.java))
+                }
+            }
+        }
     }
 
     private fun extrairColetaEntrega(textos: List<String>): Pair<String, String>? {
         val clean = textos
             .map { it.replace(Regex("\\s+"), " ").trim() }
-            .filter { it.length in 6..140 }
+            .filter { it.length in 5..140 }
             .filterNot { isRuidoUi(it) }
             .distinct()
-
-        var coleta: String? = null
-        var entrega: String? = null
-
-        for (i in clean.indices) {
-            val line = clean[i]
-            val lower = line.lowercase()
-            if (coleta == null && (lower.contains("coleta") || lower.contains("retirada") || lower.contains("origem"))) {
-                coleta = extrairEnderecoDaLinha(line) ?: clean.getOrNull(i + 1)?.takeIf { looksLikeAddress(it) }
-            }
-            if (entrega == null && (lower.contains("entrega") || lower.contains("destino"))) {
-                entrega = extrairEnderecoDaLinha(line) ?: clean.getOrNull(i + 1)?.takeIf { looksLikeAddress(it) }
-            }
-        }
-
-        if (coleta != null && entrega != null && coleta != entrega) {
-            return coleta to entrega
-        }
 
         val enderecos = clean.filter { looksLikeAddress(it) }.distinct()
         if (enderecos.size >= 2 && enderecos[0] != enderecos[1]) {
@@ -75,23 +73,8 @@ class DeliveryAccessibilityService : AccessibilityService() {
 
     private fun isRuidoUi(text: String): Boolean {
         val l = text.lowercase()
-        return l.contains("qr code") ||
-            l.contains("cheguei no local") ||
-            l.contains("abrir gps") ||
-            l.contains("em deslocamento") ||
-            l.contains("sos") ||
-            l.contains("aguardar") ||
-            l.contains("fechar") ||
-            l.matches(Regex("^(coleta|entrega)\\s*\\d*$"))
-    }
-
-    private fun extrairEnderecoDaLinha(line: String): String? {
-        val idx = line.indexOf(':')
-        if (idx in 1 until line.length - 4) {
-            val after = line.substring(idx + 1).trim()
-            if (looksLikeAddress(after)) return after
-        }
-        return if (looksLikeAddress(line)) line else null
+        return l.contains("qr code") || l.contains("cheguei no local") ||
+            l.contains("abrir gps") || l.contains("sos") || l.contains("aguardar")
     }
 
     private fun looksLikeAddress(text: String): Boolean {
